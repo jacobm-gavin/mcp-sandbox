@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Sandbox</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div class="background-glow"></div>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Local Demo Workbench</p>
+      <h1>MCP Sandbox</h1>
+    </div>
+    <div class="topbar-status">
+      <div class="status-chip">
+        <span class="status-label">Endpoint</span>
+        <strong id="endpoint-chip">Loading...</strong>
+      </div>
+      <div class="status-chip accent">
+        <span class="status-label">Model</span>
+        <strong id="model-chip">Loading...</strong>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="panel rail">
+      <div class="panel-header">
+        <div>
+          <p class="eyebrow">Runtime</p>
+          <h2>Model Settings</h2>
+        </div>
+      </div>
+
+      <form id="model-form" class="form-stack">
+        <label>
+          <span>Base URL</span>
+          <input id="base-url" name="base_url" type="url" required>
+        </label>
+        <label>
+          <span>API Key</span>
+          <input id="api-key" name="api_key" type="password" autocomplete="off">
+        </label>
+        <label>
+          <span>Model Name</span>
+          <input id="model-name" name="model" type="text" required>
+        </label>
+
+        <div class="input-grid">
+          <label>
+            <span>Temperature</span>
+            <input id="temperature" name="temperature" type="number" min="0" max="2" step="0.1" required>
+          </label>
+          <label>
+            <span>Max Tokens</span>
+            <input id="max-tokens" name="max_tokens" type="number" min="1" max="8192" step="1" required>
+          </label>
+        </div>
+
+        <label>
+          <span>Timeout (seconds)</span>
+          <input id="timeout-seconds" name="timeout_seconds" type="number" min="1" max="600" step="1" required>
+        </label>
+
+        <label>
+          <span>System Prompt</span>
+          <textarea id="system-prompt" name="system_prompt" rows="5"></textarea>
+        </label>
+
+        <button type="submit" class="primary">Save Model Settings</button>
+      </form>
+
+      <div class="panel-section">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow">Transport</p>
+            <h2>MCP Servers</h2>
+          </div>
+          <button id="add-server-btn" type="button" class="ghost">Add Server</button>
+        </div>
+        <div id="server-list" class="server-list"></div>
+      </div>
+    </section>
+
+    <section class="panel stage">
+      <div class="panel-header stage-header">
+        <div>
+          <p class="eyebrow">Conversation</p>
+          <h2>Tool-Aware Chat</h2>
+        </div>
+        <button id="new-conversation-btn" type="button" class="ghost">New Conversation</button>
+      </div>
+
+      <section class="catalog-shell">
+        <div class="catalog-header">
+          <div>
+            <p class="eyebrow">Exposure</p>
+            <h3>Available Tools</h3>
+          </div>
+        </div>
+        <div id="tool-catalog" class="tool-catalog"></div>
+      </section>
+
+      <div id="chat-log" class="chat-log"></div>
+
+      <form id="composer-form" class="composer">
+        <label class="composer-label" for="prompt-input">Prompt</label>
+        <textarea id="prompt-input" rows="4" placeholder="Ask the model to use one of the configured MCP tools."></textarea>
+        <div class="composer-actions">
+          <span id="composer-status" class="muted">Ready</span>
+          <button id="send-btn" type="submit" class="primary">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <aside class="panel inspector">
+      <div class="panel-header">
+        <div>
+          <p class="eyebrow">Transparency</p>
+          <h2>Trace Inspector</h2>
+        </div>
+      </div>
+
+      <section class="panel-section tight">
+        <div id="issue-list" class="issue-list"></div>
+      </section>
+
+      <div id="trace-log" class="trace-log"></div>
+    </aside>
+  </main>
+
+  <dialog id="server-dialog">
+    <form id="server-form" method="dialog" class="dialog-card">
+      <div class="dialog-header">
+        <div>
+          <p class="eyebrow">Registry</p>
+          <h2 id="dialog-title">Add MCP Server</h2>
+        </div>
+        <button type="button" id="close-dialog-btn" class="ghost small">Close</button>
+      </div>
+
+      <input id="server-id" type="hidden">
+
+      <label>
+        <span>Name</span>
+        <input id="server-name" type="text" required>
+      </label>
+
+      <div class="input-grid">
+        <label>
+          <span>Alias</span>
+          <input id="server-alias" type="text" placeholder="filesystem">
+        </label>
+        <label>
+          <span>Timeout (seconds)</span>
+          <input id="server-timeout" type="number" min="1" max="300" step="1" value="30" required>
+        </label>
+      </div>
+
+      <label>
+        <span>Command</span>
+        <input id="server-command" type="text" required>
+      </label>
+
+      <label>
+        <span>Args</span>
+        <textarea id="server-args" rows="4" placeholder="One argument per line"></textarea>
+      </label>
+
+      <label>
+        <span>Working Directory</span>
+        <input id="server-cwd" type="text" placeholder="/path/to/project">
+      </label>
+
+      <label>
+        <span>Environment Variables</span>
+        <textarea id="server-env" rows="4" placeholder="KEY=value"></textarea>
+      </label>
+
+      <label class="checkbox-row">
+        <input id="server-enabled" type="checkbox" checked>
+        <span>Enabled</span>
+      </label>
+
+      <div class="dialog-actions">
+        <button type="submit" class="primary">Save Server</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

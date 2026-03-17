@@ -1,0 +1,31 @@
+{
+  "model_config": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "api_key": "",
+    "model": "devstral",
+    "system_prompt": "You are operating inside an MCP demo sandbox. Prefer available tools when they improve accuracy or help complete the user's request. Base your final answer on the returned tool output and be explicit about uncertainty.",
+    "temperature": 0.2,
+    "max_tokens": 1200,
+    "timeout_seconds": 90.0
+  },
+  "servers": [
+    {
+      "id": "postgres-mcp",
+      "name": "Postgres MCP Pro",
+      "alias": "postgres",
+      "command": "/opt/homebrew/bin/uvx",
+      "args": [
+        "--python",
+        "3.12",
+        "postgres-mcp",
+        "--access-mode=restricted"
+      ],
+      "cwd": null,
+      "env": {
+        "DATABASE_URI": "postgresql://username:password@localhost:5432/dbname"
+      },
+      "enabled": false,
+      "timeout_seconds": 60.0
+    }
+  ]
+}
