@@ -1,27 +1,42 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
+import tempfile
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter
 from typing import Any
+from uuid import uuid4
+
+from fastmcp import Client
+from fastmcp.client.messages import MessageHandler
+from fastmcp.client.transports import StdioTransport
 
 from .schemas import MCPServerConfig, ServerIssue, ToolCatalogItem
 from .utils import compact_jsonable, safe_tool_name
 
 
-SUPPORTED_PROTOCOL_VERSIONS = (
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-)
-
-
 class MCPError(RuntimeError):
     """Raised when an MCP server cannot be used."""
+
+
+def _serialize_model(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return compact_jsonable(value.model_dump(mode="json", exclude_none=True))
+    return compact_jsonable(value)
+
+
+class SessionMessageRecorder(MessageHandler):
+    def __init__(self) -> None:
+        self.notifications: deque[dict[str, Any]] = deque(maxlen=30)
+
+    async def on_notification(self, message: Any) -> None:
+        self.notifications.append(_serialize_model(message))
+
+    async def on_exception(self, message: Exception) -> None:
+        self.notifications.append({"type": "exception", "error": str(message)})
 
 
 @dataclass(slots=True)
@@ -57,19 +72,14 @@ class ToolBinding:
 class MCPClientSession:
     def __init__(self, server: MCPServerConfig) -> None:
         self.server = server
-        self.process: asyncio.subprocess.Process | None = None
-        self._reader_task: asyncio.Task[None] | None = None
-        self._stderr_task: asyncio.Task[None] | None = None
         self._start_lock = asyncio.Lock()
-        self._write_lock = asyncio.Lock()
-        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._request_id = 0
-        self.initialized = False
+        self.client: Client | None = None
+        self.transport: StdioTransport | None = None
+        self.message_recorder: SessionMessageRecorder | None = None
         self.protocol_version: str | None = None
         self.server_info: dict[str, Any] = {}
-        self.stderr_tail: deque[str] = deque(maxlen=60)
-        self.notification_tail: deque[dict[str, Any]] = deque(maxlen=30)
         self.last_start_duration_ms: int | None = None
+        self.stderr_log_path: Path | None = None
 
     def signature(self) -> tuple[Any, ...]:
         return (
@@ -82,216 +92,136 @@ class MCPClientSession:
 
     async def ensure_started(self) -> None:
         async with self._start_lock:
-            if (
-                self.process
-                and self.process.returncode is None
-                and self.initialized
-            ):
+            if self.client and self.client.is_connected():
                 return
 
-            last_error: Exception | None = None
-            for version in SUPPORTED_PROTOCOL_VERSIONS:
-                try:
-                    await self.stop()
-                    start = perf_counter()
-                    await self._spawn_process()
-                    result = await self._request(
-                        "initialize",
-                        {
-                            "protocolVersion": version,
-                            "capabilities": {
-                                "roots": {"listChanged": False},
-                                "sampling": {},
-                            },
-                            "clientInfo": {
-                                "name": "MCP Sandbox",
-                                "version": "0.1.0",
-                            },
-                        },
-                        initialize_phase=True,
-                    )
-                    self.protocol_version = result.get("protocolVersion", version)
-                    self.server_info = result.get("serverInfo", {})
-                    await self._notify("notifications/initialized", {})
-                    self.initialized = True
-                    self.last_start_duration_ms = int((perf_counter() - start) * 1000)
-                    return
-                except Exception as exc:
-                    last_error = exc
-
             await self.stop()
-            raise MCPError(
-                f"Failed to initialize '{self.server.name}'. {last_error}"
-            ) from last_error
+
+            self.message_recorder = SessionMessageRecorder()
+            self.stderr_log_path = Path(tempfile.gettempdir()) / (
+                f"mcp-sandbox-{self.server.id}-{uuid4().hex}.stderr.log"
+            )
+            self.transport = StdioTransport(
+                command=self.server.command,
+                args=list(self.server.args),
+                env={**os.environ, **self.server.env},
+                cwd=self.server.cwd or None,
+                keep_alive=True,
+                log_file=self.stderr_log_path,
+            )
+            self.client = Client(
+                self.transport,
+                timeout=self.server.timeout_seconds,
+                init_timeout=max(self.server.timeout_seconds, 10.0),
+                message_handler=self.message_recorder,
+            )
+
+            start = perf_counter()
+            try:
+                await self.client.__aenter__()
+                init_result = self.client.initialize_result or await self.client.initialize()
+            except FileNotFoundError as exc:
+                await self.stop()
+                raise MCPError(
+                    f"Command not found for server '{self.server.name}': {self.server.command}"
+                ) from exc
+            except OSError as exc:
+                await self.stop()
+                raise MCPError(
+                    f"Could not start server '{self.server.name}': {exc}"
+                ) from exc
+            except Exception as exc:
+                await self.stop()
+                raise MCPError(
+                    f"Failed to initialize '{self.server.name}': {exc}"
+                ) from exc
+
+            self.protocol_version = init_result.protocolVersion
+            self.server_info = _serialize_model(init_result.serverInfo)
+            self.last_start_duration_ms = int((perf_counter() - start) * 1000)
 
     async def stop(self) -> None:
-        for future in self._pending.values():
-            if not future.done():
-                future.set_exception(MCPError("MCP session closed."))
-        self._pending.clear()
+        client = self.client
+        self.client = None
+        self.transport = None
+        self.message_recorder = None
+        self.protocol_version = None
+        self.server_info = {}
+        self.last_start_duration_ms = None
+        stderr_log_path = self.stderr_log_path
+        self.stderr_log_path = None
 
-        for task in (self._reader_task, self._stderr_task):
-            if task:
-                task.cancel()
-
-        self._reader_task = None
-        self._stderr_task = None
-        self.initialized = False
-
-        if self.process and self.process.returncode is None:
-            self.process.terminate()
+        if client:
             try:
-                await asyncio.wait_for(self.process.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
+                await client.close()
+            except Exception:
+                pass
 
-        self.process = None
+        if stderr_log_path and stderr_log_path.exists():
+            try:
+                stderr_log_path.unlink()
+            except OSError:
+                pass
 
     async def list_tools(self) -> list[dict[str, Any]]:
         await self.ensure_started()
-        tools: list[dict[str, Any]] = []
-        cursor: str | None = None
-        while True:
-            params = {"cursor": cursor} if cursor else None
-            result = await self._request("tools/list", params)
-            page = result.get("tools", [])
-            tools.extend(page)
-            cursor = result.get("nextCursor")
-            if not cursor:
-                break
-        return tools
+        assert self.client is not None
+        try:
+            return [
+                _serialize_model(tool)
+                for tool in await self.client.list_tools()
+            ]
+        except Exception as exc:
+            await self.stop()
+            raise MCPError(
+                f"Could not list tools for server '{self.server.name}': {exc}"
+            ) from exc
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         await self.ensure_started()
-        return await self._request(
-            "tools/call",
-            {"name": name, "arguments": compact_jsonable(arguments)},
-        )
+        assert self.client is not None
+        try:
+            result = await self.client.call_tool(
+                name,
+                compact_jsonable(arguments),
+                timeout=self.server.timeout_seconds,
+                raise_on_error=False,
+            )
+        except Exception as exc:
+            await self.stop()
+            raise MCPError(
+                f"Could not execute tool '{name}' on server '{self.server.name}': {exc}"
+            ) from exc
+
+        return {
+            "content": [_serialize_model(item) for item in result.content],
+            "structuredContent": compact_jsonable(result.structured_content),
+            "data": compact_jsonable(result.data),
+            "meta": compact_jsonable(result.meta),
+            "isError": result.is_error,
+        }
 
     def debug_snapshot(self) -> dict[str, Any]:
         return {
             "protocol_version": self.protocol_version,
             "server_info": self.server_info,
-            "stderr_tail": list(self.stderr_tail),
-            "notifications": list(self.notification_tail),
+            "stderr_tail": self._read_stderr_tail(),
+            "notifications": list(self.message_recorder.notifications)
+            if self.message_recorder
+            else [],
             "start_duration_ms": self.last_start_duration_ms,
         }
 
-    async def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
-        if params:
-            payload["params"] = params
-        await self._send(payload)
-
-    async def _spawn_process(self) -> None:
-        try:
-            self.process = await asyncio.create_subprocess_exec(
-                self.server.command,
-                *self.server.args,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self.server.cwd or None,
-                env={**os.environ, **self.server.env},
-            )
-        except FileNotFoundError as exc:
-            raise MCPError(
-                f"Command not found for server '{self.server.name}': {self.server.command}"
-            ) from exc
-        except OSError as exc:
-            raise MCPError(
-                f"Could not start server '{self.server.name}': {exc}"
-            ) from exc
-
-        self._reader_task = asyncio.create_task(self._read_stdout())
-        self._stderr_task = asyncio.create_task(self._read_stderr())
-
-    async def _request(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
-        initialize_phase: bool = False,
-    ) -> dict[str, Any]:
-        if not self.process or self.process.returncode is not None:
-            raise MCPError(f"Server '{self.server.name}' is not running.")
-
-        self._request_id += 1
-        request_id = str(self._request_id)
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending[request_id] = future
-
-        payload: dict[str, Any] = {
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": method,
-        }
-        if params:
-            payload["params"] = compact_jsonable(params)
-
-        await self._send(payload)
+    def _read_stderr_tail(self) -> list[str]:
+        if not self.stderr_log_path or not self.stderr_log_path.exists():
+            return []
 
         try:
-            message = await asyncio.wait_for(
-                future,
-                timeout=max(self.server.timeout_seconds, 10.0)
-                if initialize_phase
-                else self.server.timeout_seconds,
-            )
-        finally:
-            self._pending.pop(request_id, None)
+            lines = self.stderr_log_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
 
-        if "error" in message:
-            error = message["error"]
-            raise MCPError(
-                f"MCP {method} error {error.get('code')}: {error.get('message')}"
-            )
-
-        return message.get("result", {})
-
-    async def _send(self, payload: dict[str, Any]) -> None:
-        if not self.process or not self.process.stdin:
-            raise MCPError(f"Server '{self.server.name}' is not writable.")
-
-        wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-        async with self._write_lock:
-            self.process.stdin.write(wire.encode("utf-8"))
-            await self.process.stdin.drain()
-
-    async def _read_stdout(self) -> None:
-        assert self.process and self.process.stdout
-        try:
-            while line := await self.process.stdout.readline():
-                text = line.decode("utf-8", errors="replace").strip()
-                if not text:
-                    continue
-                try:
-                    message = json.loads(text)
-                except json.JSONDecodeError:
-                    self.stderr_tail.append(f"[stdout parse error] {text}")
-                    continue
-
-                if "id" in message:
-                    future = self._pending.get(str(message["id"]))
-                    if future and not future.done():
-                        future.set_result(message)
-                else:
-                    self.notification_tail.append(message)
-        except asyncio.CancelledError:
-            return
-        finally:
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(MCPError("MCP server disconnected."))
-
-    async def _read_stderr(self) -> None:
-        assert self.process and self.process.stderr
-        try:
-            while line := await self.process.stderr.readline():
-                self.stderr_tail.append(line.decode("utf-8", errors="replace").rstrip())
-        except asyncio.CancelledError:
-            return
+        return lines[-60:]
 
 
 class MCPRegistry:
@@ -336,14 +266,20 @@ class MCPRegistry:
                 continue
 
             for tool in result:
-                exposed_name = safe_tool_name(server.alias or server.name, tool.get("name", "tool"), taken_names)
+                exposed_name = safe_tool_name(
+                    server.alias or server.name,
+                    tool.get("name", "tool"),
+                    taken_names,
+                )
                 bindings.append(
                     ToolBinding(
                         exposed_name=exposed_name,
                         raw_name=tool.get("name", exposed_name),
                         server=server,
                         description=tool.get("description", ""),
-                        input_schema=tool.get("inputSchema", {"type": "object", "properties": {}}),
+                        input_schema=tool.get(
+                            "inputSchema", {"type": "object", "properties": {}}
+                        ),
                     )
                 )
 
@@ -361,7 +297,11 @@ class MCPRegistry:
         taken: set[str] = set()
         bindings = [
             ToolBinding(
-                exposed_name=safe_tool_name(server.alias or server.name, tool.get("name", "tool"), taken),
+                exposed_name=safe_tool_name(
+                    server.alias or server.name,
+                    tool.get("name", "tool"),
+                    taken,
+                ),
                 raw_name=tool.get("name", "tool"),
                 server=server,
                 description=tool.get("description", ""),

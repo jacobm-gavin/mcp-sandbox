@@ -31,7 +31,7 @@ uvicorn app:app --reload --port 8001
 ## Notes
 
 - State is persisted in [`data/app_state.json`](./data/app_state.json) once the app runs.
-- The backend stays intentionally small: FastAPI, stdio subprocess management, local JSON persistence, and a basic chat loop.
+- The backend stays intentionally small: FastAPI, `fastmcp` for stdio MCP transport, local JSON persistence, and a basic chat loop.
 - The current implementation focuses on `stdio` MCP servers only, per your requirement.
 
 ## Included Mock Server
